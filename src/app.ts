@@ -47,15 +47,23 @@ const port = process.env.PORT || 3000;
 export const userSocketIds = new Map();
 const onlineUsers = new Set();
 
+const allowedOrigins = [
+	"http://localhost:5173",
+	"http://localhost:4173",
+	...(process.env.CLIENT_SERVER?.split(",").map((origin) => origin.trim()) ?? []),
+].filter(Boolean);
+
+if (!process.env.CLIENT_SERVER) {
+	console.warn(
+		"CLIENT_SERVER env var is not set - the deployed frontend's origin will be rejected by CORS."
+	);
+}
+
 const app = express();
 const server = createServer(app);
 const io = new Server(server, {
 	cors: {
-		origin: [
-			"http://localhost:5173",
-			"http://localhost:4173",
-			process.env.CLIENT_SERVER as string,
-		],
+		origin: allowedOrigins,
 		methods: ["GET", "POST", "PUT", "DELETE"],
 		credentials: true,
 	},
@@ -67,11 +75,7 @@ app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(
 	cors({
-		origin: [
-			"http://localhost:5173",
-			"http://localhost:4173",
-			process.env.CLIENT_SERVER as string,
-		],
+		origin: allowedOrigins,
 		methods: ["GET", "POST", "PUT", "DELETE"],
 		credentials: true,
 	})
