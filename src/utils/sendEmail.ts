@@ -8,9 +8,6 @@ export async function sendVerificationEMail(
 ): Promise<ApiResponse> {
 	try {
 		const transporter = nodeMailer.createTransport({
-			host: "smtp.gmail.com",
-			port: process.env.SMTP_PORT,
-			secure: true,
 			service: process.env.SMTP_SERVICE,
 			auth: {
 				user: process.env.SMTP_MAIL,
@@ -34,12 +31,7 @@ Safe travels,
 The Travel Link Team`,
 		};
 
-		transporter.sendMail(mailOptions, function (err, data) {
-			if (err) {
-				console.log(err);
-				return { success: true, message: "Failed to Send Verification Email" };
-			}
-		});
+		await transporter.sendMail(mailOptions);
 		return { success: true, message: "Verification email sent successfully" };
 	} catch (error) {
 		return { success: false, message: "Failed to Send Verification Email" };
