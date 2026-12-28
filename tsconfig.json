@@ -6,6 +6,8 @@
 		"rootDir": "src",
 		"outDir": "dist",
 		"strict": true,
+		"skipLibCheck": true,
 		"typeRoots": ["dist/types", "./node_modules/@types"]
-	}
+	},
+	"include": ["src"]
 }

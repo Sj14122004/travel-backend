@@ -1,14 +1,9 @@
-import mongoose, { Document, Schema } from "mongoose";
+import mongoose, { Document, Schema, Types } from "mongoose";
 
-type user = {
-	type: Schema.Types.ObjectId;
-	ref: "User";
-};
-
-interface RequestModel extends Document {
+export interface RequestModel extends Document {
 	requestType: string;
-	sender: user;
-	receiver: user;
+	sender: Types.ObjectId;
+	receiver: Types.ObjectId;
 	read: boolean;
 }
 
@@ -33,7 +28,17 @@ const schema: Schema<RequestModel> = new Schema(
 			default: false,
 		},
 	},
-	{ timestamps: true }
+	{ timestamps: true, autoIndex: false }
+);
+
+schema.index({ receiver: 1, createdAt: -1 });
+schema.index({ receiver: 1, read: 1 });
+schema.index({ receiver: 1, requestType: 1 });
+schema.index({ sender: 1, createdAt: -1 });
+// Two quick clicks cannot create two requests to the same person.
+schema.index(
+	{ sender: 1, receiver: 1 },
+	{ unique: true, partialFilterExpression: { requestType: "friend" } }
 );
 
 export const Requests =

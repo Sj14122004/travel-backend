@@ -1,97 +1,76 @@
-import { NextFunction, Request, Response } from "express";
+import { NEW_MESSAGE, NEW_MESSAGE_ALERT } from "../constants/events.js";
+import { uploadAttachments } from "../lib/cloudinary.js";
+import { emitEvent } from "../lib/helper.js";
 import { TryCatch } from "../middlewares/error.js";
 import { Chat } from "../models/chatModel.js";
 import { Message } from "../models/messageModel.js";
-import ErrorHandler from "../utils/errorHandler.js";
 import { User } from "../models/userModel.js";
-import { NEW_MESSAGE, NEW_MESSAGE_ALERT } from "../constants/events.js";
-import { emitEvent, uploadFilesToCloudinary } from "../lib/helper.js";
+import ErrorHandler from "../utils/errorHandler.js";
 
-export const sendAttachments = TryCatch(
-	async (req: Request, res: Response, next: NextFunction) => {
-		const { chatId } = req.body;
+const PAGE_SIZE = 20;
 
-		if (!req.files || req.files.length === 0)
-			return next(new ErrorHandler(400, "No attachments found"));
+export const sendAttachments = TryCatch(async (req, res, next) => {
+	const { chatId } = req.body;
+	const files = (req.files ?? []) as Express.Multer.File[];
 
-		if (Number(req.files.length) > 5)
-			return next(new ErrorHandler(400, "Maximum 5 attachments are allowed"));
+	if (files.length === 0)
+		return next(new ErrorHandler(400, "No attachments found"));
 
-		const [chat, user] = await Promise.all([
-			Chat.findById(chatId),
-			User.findById(req.user, "name"),
-		]);
+	const [chat, user] = await Promise.all([
+		Chat.findOne({ _id: chatId, members: req.user }).lean<{
+			members: unknown[];
+		}>(),
+		User.findById(req.user, "name").lean(),
+	]);
 
-		if (!chat) return next(new ErrorHandler(404, "Chat not found"));
+	if (!chat || !user) return next(new ErrorHandler(404, "Chat not found"));
 
-		const files = req.files || [];
-		if (files.length === 0)
-			return next(new ErrorHandler(400, "No attachments found"));
+	const attachments = await uploadAttachments(files);
 
-		const attachments = await uploadFilesToCloudinary(files as []);
+	const message = await Message.create({
+		content: "",
+		attachments,
+		sender: req.user,
+		chat: chatId,
+	});
 
-		const messageForRealTime = {
+	emitEvent(req, NEW_MESSAGE, chat.members, {
+		message: {
+			_id: message._id,
 			content: "",
 			attachments,
-			sender: {
-				_id: req.user,
-				name: user!.name,
-			},
+			sender: { _id: req.user, name: user.name },
 			chat: chatId,
-		};
+			createdAt: message.createdAt,
+		},
+		chatId,
+	});
+	emitEvent(req, NEW_MESSAGE_ALERT, chat.members, { chatId });
 
-		const messageForDb = {
-			content: "",
-			attachments,
-			sender: req.user,
-			chat: chatId,
-		};
+	res.status(201).json({ success: true, message });
+});
 
-		const message = await Message.create(messageForDb);
+export const getMessages = TryCatch(async (req, res, next) => {
+	const chatId = req.params.id;
+	const { page } = req.query;
 
-		emitEvent(req, NEW_MESSAGE, chat.members, {
-			message: messageForRealTime,
-			chatId,
-		});
-
-		emitEvent(req, NEW_MESSAGE_ALERT, chat.members, { chatId });
-
-		res.status(201).json({
-			success: true,
-			message,
-		});
+	if (!(await Chat.exists({ _id: chatId, members: req.user }))) {
+		return next(new ErrorHandler(403, "You are not a member of this chat"));
 	}
-);
 
-export const getMessages = TryCatch(
-	async (req: Request, res: Response, next: NextFunction) => {
-		const chatId = req.params.id;
+	const [messages, totalMessagesCount] = await Promise.all([
+		Message.find({ chat: chatId })
+			.sort({ createdAt: -1, _id: -1 })
+			.skip((page - 1) * PAGE_SIZE)
+			.limit(PAGE_SIZE)
+			.populate("sender", "name")
+			.lean(),
+		Message.countDocuments({ chat: chatId }),
+	]);
 
-		const chat = await Chat.findById(chatId);
-		if (!chat.members.includes(req.user!.toString())) {
-			return next(new ErrorHandler(403, "You are not a member of this chat"));
-		}
-
-		const { page = 1 } = req.query;
-
-		const limit = 20;
-
-		const [messages, totalMessagesCount] = await Promise.all([
-			Message.find({ chat: chatId })
-				.sort({ createdAt: -1 })
-				.skip((Number(page) - 1) * limit)
-				.limit(limit)
-				.populate("sender", "name")
-				.lean(),
-			Message.countDocuments({ chat: chatId }),
-		]);
-
-		const totalPages = Math.ceil(totalMessagesCount / limit) || 0;
-
-		return res.status(200).json({
-			success: true,
-			messages: messages.reverse(),
-			totalPages,
-		});
-	}
-);
+	return res.status(200).json({
+		success: true,
+		messages: messages.reverse(),
+		totalPages: Math.ceil(totalMessagesCount / PAGE_SIZE) || 0,
+	});
+});

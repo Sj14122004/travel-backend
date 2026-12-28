@@ -1,0 +1,41 @@
+name: Backup
+# Off until the repository variable BACKUP_ENABLED is "true".
+# Every backup is encrypted, uploaded, then restored into a throwaway database.
+on:
+  schedule:
+    - cron: "30 21 * * *"
+  workflow_dispatch:
+permissions: { contents: read }
+
+jobs:
+  backup:
+    if: vars.BACKUP_ENABLED == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    services:
+      restore:
+        image: mongo:7
+        ports: ["27018:27017"]
+    env:
+      MONGO_URL: ${{ secrets.BACKUP_MONGO_URL }}
+      MONGO_DB_NAME: ${{ vars.MONGO_DB_NAME || 'tripunite' }}
+      BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+      BACKUP_S3_BUCKET: ${{ secrets.BACKUP_S3_BUCKET }}
+      BACKUP_S3_ENDPOINT: ${{ secrets.BACKUP_S3_ENDPOINT }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+      RESTORE_MONGO_URL: mongodb://localhost:27018
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the settings
+        run: test -n "$MONGO_URL" && test -n "$BACKUP_PASSPHRASE" && test -n "$BACKUP_S3_BUCKET"
+      - name: Install MongoDB tools
+        run: |
+          curl -fsSL https://pgp.mongodb.com/server-7.0.asc | sudo gpg --dearmor -o /usr/share/keyrings/mongodb.gpg
+          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/mongodb.gpg] https://repo.mongodb.org/apt/ubuntu jammy/mongodb-org/7.0 multiverse" |
+            sudo tee /etc/apt/sources.list.d/mongodb.list
+          sudo apt-get update -qq
+          sudo apt-get install -yqq mongodb-database-tools mongodb-mongosh
+      - name: Back up, then prove it restores
+        run: bash scripts/test-restore.sh "$(bash scripts/backup.sh | tail -n 1)"

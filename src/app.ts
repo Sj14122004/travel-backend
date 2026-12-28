@@ -1,240 +1,132 @@
-import { v2 as cloudinary } from "cloudinary";
+import compression from "compression";
 import cookieParser from "cookie-parser";
 import cors from "cors";
-import dotenv from "dotenv";
 import express from "express";
+import helmet from "helmet";
 import { createServer } from "http";
-import morgan from "morgan";
-import { Server } from "socket.io";
-import { v4 as uuid } from "uuid";
-import {
-	ANSWER,
-	ICE_CANDIDATE,
-	INIT_VIDEO_CALL,
-	NEW_MESSAGE,
-	NEW_MESSAGE_ALERT,
-	OFFER,
-	ONLINE_USERS,
-	SEND_OFFER,
-	START_TYPING,
-	START_VIDEO_CALL,
-	STOP_TYPING,
-	STOP_VIDEO_CALL,
-} from "./constants/events.js";
-import { getSocketIDs } from "./lib/helper.js";
-import { socketAuthenticator } from "./middlewares/auth.js";
+import mongoose from "mongoose";
+import { assertEnv, env } from "./config/env.js";
+import { startWorker, stopWorker } from "./jobs/queue.js";
+import { captureError, flushErrors, startErrorTracking } from "./lib/errorTracking.js";
+import { logger } from "./lib/logger.js";
+import { closeRedis } from "./lib/redis.js";
 import { errorMiddleware } from "./middlewares/error.js";
-import { Message } from "./models/messageModel.js";
-import { connectDB } from "./utils/connectDB.js";
-
+import { limits } from "./middlewares/rateLimits.js";
+import { observeRequest } from "./middlewares/requestContext.js";
+import { requireTrustedOrigin } from "./middlewares/security.js";
+import adminRoutes from "./routes/adminRoutes.js";
 import chatRoutes from "./routes/chatRoutes.js";
+import healthRoutes, { markShuttingDown } from "./routes/healthRoutes.js";
 import messageRoutes from "./routes/messageRoutes.js";
 import requestRoutes from "./routes/requestRoutes.js";
 import userRoutes from "./routes/userRoutes.js";
-import { AuthenticatedSocket } from "./types/types.js";
-import { rateLimit } from "express-rate-limit";
+import { createSocketServer } from "./socket.js";
+import { connectDB } from "./utils/connectDB.js";
 
-dotenv.config({ path: "./.env" });
+assertEnv();
+await startErrorTracking();
 
-cloudinary.config({
-	cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
-	api_key: process.env.CLOUDINARY_API_KEY,
-	api_secret: process.env.CLOUDINARY_API_SECRET,
-});
-
-export const envMode = process.env.NODE_ENV?.trim() || "DEVELOPMENT";
-const port = process.env.PORT || 3000;
-export const userSocketIds = new Map();
-const onlineUsers = new Set();
-
-const allowedOrigins = [
-	"http://localhost:5173",
-	"http://localhost:4173",
-	...(process.env.CLIENT_SERVER?.split(",").map((origin) => origin.trim()) ?? []),
-].filter(Boolean);
-
-if (!process.env.CLIENT_SERVER) {
-	console.warn(
+if (env.clientOrigins.length === 0) {
+	logger.warn(
 		"CLIENT_SERVER env var is not set - the deployed frontend's origin will be rejected by CORS."
 	);
 }
 
 const app = express();
-const server = createServer(app);
-const io = new Server(server, {
-	cors: {
-		origin: allowedOrigins,
-		methods: ["GET", "POST", "PUT", "DELETE"],
-		credentials: true,
-	},
-});
+export const server = createServer(app);
+export const io = createSocketServer(server);
 
 app.set("io", io);
 app.set("trust proxy", 1);
+app.disable("x-powered-by");
 
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+app.use(observeRequest);
+app.use(helmet({ crossOriginResourcePolicy: { policy: "cross-origin" } }));
 app.use(
 	cors({
-		origin: allowedOrigins,
+		origin: env.allowedOrigins,
 		methods: ["GET", "POST", "PUT", "DELETE"],
 		credentials: true,
+		maxAge: 600,
 	})
 );
-app.use(morgan("dev"));
+app.use(compression()); // Brotli when the browser accepts it, otherwise gzip
+app.use(healthRoutes);
+
+app.get("/", (_req, res) => {
+	res.send("Hello, World!");
+});
+
+app.use(limits.global);
+app.use(requireTrustedOrigin);
+app.use(express.json({ limit: "50kb" }));
 app.use(cookieParser());
 
-export const dbPromise = connectDB();
-
-app.use(async (req, res, next) => {
-  try {
-    await dbPromise;
-    next();
-  } catch (error) {
-    next(error);
-  }
+app.use((_req, res, next) => {
+	// Answers are personal: browsers may keep them, shared caches may not.
+	res.setHeader("Cache-Control", "private, no-cache");
+	next();
 });
 
-const limiter = rateLimit({
-	windowMs: 15 * 60 * 1000, // 15 minutes
-	limit: 1000, // Limit each IP to 100 requests per `window` (here, per 15 minutes).
-	standardHeaders: "draft-7", // draft-6: `RateLimit-*` headers; draft-7: combined `RateLimit` header
-	legacyHeaders: false, // Disable the `X-RateLimit-*` headers.
-	// store: ... , // Redis, Memcached, etc. See below.
-});
-
-// Apply the rate limiting middleware to all requests.
-app.use(limiter);
-
-app.get("/", (req, res) => {
-	res.send("Hello, World!");
+app.use(async (_req, _res, next) => {
+	try {
+		await connectDB();
+		next();
+	} catch (error) {
+		next(error);
+	}
 });
 
 app.use("/api/v1/user", userRoutes);
 app.use("/api/v1/request", requestRoutes);
 app.use("/api/v1/chat", chatRoutes);
 app.use("/api/v1/message", messageRoutes);
+app.use("/api/v1/admin", adminRoutes);
 
-app.get("*", (req, res) => {
+app.use((_req, res) => {
 	res.status(404).json({
 		success: false,
 		message: "Page not found",
 	});
 });
 
-io.use((socket: any, next) => {
-	cookieParser()(
-		socket.request as any,
-		socket.request.res as any,
-		async (err) => await socketAuthenticator(err, socket, next)
-	);
-});
-
-io.on("connection", (socket: AuthenticatedSocket) => {
-	console.log("A user connected");
-
-	const user = socket.user;
-
-	userSocketIds.set(user._id.toString(), socket.id);
-
-	onlineUsers.add(user._id.toString());
-
-	socket.broadcast.emit(ONLINE_USERS, Array.from(onlineUsers));
-
-	socket.on(NEW_MESSAGE, async ({ chatId, members, message }) => {
-		const messageForRealtime = {
-			content: message,
-			_id: uuid(),
-			sender: {
-				_id: user._id,
-				name: user.name,
-			},
-			chat: chatId,
-			createdAt: new Date().toISOString(),
-		};
-
-		const messageForDB = {
-			content: message,
-			sender: user._id,
-			chat: chatId,
-		};
-
-		const membersSocketIds = getSocketIDs(members);
-
-		io.to(membersSocketIds).emit(NEW_MESSAGE, {
-			chatId,
-			message: messageForRealtime,
-		});
-		io.to(membersSocketIds).emit(NEW_MESSAGE_ALERT, { chatId });
-
-		try {
-			await Message.create(messageForDB);
-		} catch (error) {
-			console.log(error);
-		}
-	});
-
-	socket.on(START_TYPING, ({ chatId, members }) => {
-		const membersSocketIds = getSocketIDs(members);
-		socket.to(membersSocketIds).emit(START_TYPING, { chatId });
-	});
-
-	socket.on(STOP_TYPING, ({ chatId, members }) => {
-		const membersSocketIds = getSocketIDs(members);
-		socket.to(membersSocketIds).emit(STOP_TYPING, { chatId });
-	});
-
-	socket.on(ONLINE_USERS, () => {
-		socket.emit(ONLINE_USERS, Array.from(onlineUsers));
-	});
-
-	socket.on(START_VIDEO_CALL, ({ members, chatId }) => {
-		const membersSocketIds = getSocketIDs(members);
-		socket
-			.to(membersSocketIds)
-			.emit(START_VIDEO_CALL, { name: user.name, callChatId: chatId });
-	});
-
-	socket.on(STOP_VIDEO_CALL, ({ members }) => {
-		const membersSocketIds = getSocketIDs(members);
-		socket.to(membersSocketIds).emit(STOP_VIDEO_CALL);
-	});
-
-	socket.on(INIT_VIDEO_CALL, ({ members }) => {
-		const membersSocketIds = getSocketIDs(members);
-		io.to(membersSocketIds).emit(SEND_OFFER);
-	});
-
-	socket.on(OFFER, ({ offer, members }) => {
-		const membersSocketIds = getSocketIDs(members);
-		io.to(membersSocketIds).emit(OFFER, { offer });
-	});
-
-	socket.on(ANSWER, ({ answer, members }) => {
-		const membersSocketIds = getSocketIDs(members);
-		io.to(membersSocketIds).emit(ANSWER, { answer });
-	});
-
-	socket.on(ICE_CANDIDATE, ({ candidate, members, type }) => {
-		const membersSocketIds = getSocketIDs(members);
-
-		io.to(membersSocketIds).emit(ICE_CANDIDATE, { candidate, type });
-	});
-
-	socket.on("disconnect", () => {
-		console.log("User disconnected");
-		userSocketIds.delete(user._id.toString());
-		onlineUsers.delete(user._id.toString());
-		socket.broadcast.emit(ONLINE_USERS, Array.from(onlineUsers));
-	});
-});
-
 app.use(errorMiddleware);
 
-if (process.env.VERCEL !== "1") {
-  server.listen(port, () =>
-    console.log("Server is working on Port:" + port + " in " + envMode + " Mode.")
-  );
+/** Finishes what is in progress, then closes connections. */
+const shutdown = async (reason: string, exitCode = 0) => {
+	logger.info({ reason }, "Shutting down");
+	markShuttingDown();
+	setTimeout(() => process.exit(1), 15_000).unref();
+
+	await io.close(); // Also stops new HTTP requests and waits for open ones
+	await stopWorker();
+	await mongoose.disconnect();
+	await closeRedis();
+	await flushErrors();
+	process.exit(exitCode);
+};
+
+if (!env.isServerless && !env.isTest) {
+	server.requestTimeout = 60_000;
+	server.listen(env.port, () =>
+		logger.info({ port: env.port, mode: env.nodeEnv }, "Server is working")
+	);
+
+	connectDB().catch(() => {}); // Logged already; requests try again
+	if (env.runWorker) startWorker();
+
+	process.once("SIGTERM", () => void shutdown("SIGTERM"));
+	process.once("SIGINT", () => void shutdown("SIGINT"));
+	process.once("uncaughtException", (error) => {
+		logger.fatal({ err: error }, "Uncaught exception");
+		captureError(error);
+		void shutdown("uncaughtException", 1);
+	});
 }
+
+process.on("unhandledRejection", (error) => {
+	logger.error({ err: error }, "Unhandled rejection");
+	captureError(error);
+});
 
 export default app;

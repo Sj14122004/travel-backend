@@ -1,0 +1,48 @@
+name: Deploy
+on: { workflow_call: }
+permissions: { contents: read }
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency: { group: production }
+    env:
+      VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+      VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+      VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+      # For example https://your-project.vercel.app
+      PRODUCTION_URL: ${{ vars.PRODUCTION_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm install --global vercel@69
+      - name: Remember what is live now
+        id: live
+        run: |
+          id=$(curl -fsS -H "Authorization: Bearer $VERCEL_TOKEN" \
+            "https://api.vercel.com/v13/deployments/${PRODUCTION_URL#https://}?teamId=$VERCEL_ORG_ID" | jq -er .id)
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+      - run: vercel pull --yes --environment=production --token "$VERCEL_TOKEN"
+      - run: vercel build --prod --token "$VERCEL_TOKEN"
+      - name: Upload without sending visitors to it
+        id: upload
+        run: |
+          out=$(vercel deploy --prebuilt --prod --skip-domain --yes --token "$VERCEL_TOKEN")
+          url=$(grep -oE 'https://[a-z0-9-]+\.vercel\.app' <<< "$out" | head -n 1)
+          test -n "$url"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+      - name: Go live
+        id: promote
+        run: vercel promote "${{ steps.upload.outputs.url }}" --yes --timeout 5m --token "$VERCEL_TOKEN"
+      - name: Check the live site
+        run: |
+          for try in 1 2 3 4 5 6; do
+            sleep 10
+            curl -fsS --max-time 20 "$PRODUCTION_URL/health/ready" && exit 0
+          done
+          exit 1
+      - name: Roll back
+        if: failure() && steps.promote.outcome != 'skipped'
+        run: vercel rollback "${{ steps.live.outputs.id }}" --yes --timeout 5m --token "$VERCEL_TOKEN"

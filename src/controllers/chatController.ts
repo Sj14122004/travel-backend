@@ -1,109 +1,104 @@
-import { NextFunction, Request, Response } from "express";
+import { REFETCH_CHATS } from "../constants/events.js";
+import { enqueueCleanup } from "../jobs/queue.js";
+import { emitEvent, forgetContacts, toPage } from "../lib/helper.js";
 import { TryCatch } from "../middlewares/error.js";
 import { Chat } from "../models/chatModel.js";
-import ErrorHandler from "../utils/errorHandler.js";
-import { deletePublicIdFromCloudinary, emitEvent } from "../lib/helper.js";
 import { Message } from "../models/messageModel.js";
-import { REFETCH_CHATS } from "../constants/events.js";
+import { inTransaction } from "../utils/connectDB.js";
+import ErrorHandler from "../utils/errorHandler.js";
 
-export const getAllChats = TryCatch(
-    async (req: Request, res: Response, next: NextFunction) => {
-        const chats = await Chat.find({
-            members: { $in: [req.user] },
-        }).populate("members", "name email avatar");
+const PAGE_SIZE = 30;
 
-        const transformedChats = chats
-            .map((chat) => {
-                const otherMembers = chat.members.filter(
-                    (member: any) =>
-                        member &&
-                        member._id &&
-                        member._id.toString() !== req.user!.toString()
-                );
+type Member = { _id: string; name?: string; avatar?: { url?: string } };
 
-                // Handle chats without another valid member
-                if (otherMembers.length === 0) {
-                    return null;
-                }
+const otherMember = (members: (Member | null)[], userId: string) =>
+	members.find((member) => member?._id && String(member._id) !== userId);
 
-                const otherMember = otherMembers[0];
+export const getAllChats = TryCatch(async (req, res) => {
+	const { page } = req.query;
 
-                return {
-                    _id: chat._id,
-                    name: otherMember.name || "Unknown User",
-                    avatar: otherMember.avatar?.url
-                        ? [otherMember.avatar.url]
-                        : [],
-                    members: [otherMember._id],
-                };
-            })
-            .filter((chat) => chat !== null);
+	const rows = await Chat.find({ members: req.user })
+		.sort({ _id: 1 })
+		.skip((page - 1) * PAGE_SIZE)
+		.limit(PAGE_SIZE + 1)
+		.populate("members", "name avatar")
+		.lean();
 
-        return res.status(200).json({
-            success: true,
-            chats: transformedChats,
-        });
-    }
-);
+	const { items, hasMore } = toPage(rows, PAGE_SIZE);
 
-export const getChatDetails = TryCatch(
-	async (req: Request, res: Response, next: NextFunction) => {
-		const chat = await Chat.findById(req.params.id).populate(
-			"members",
-			"name avatar"
-		);
+	const chats = items.flatMap((chat: any) => {
+		const other = otherMember(chat.members, req.user!);
+		// Skip chats whose other member no longer exists
+		if (!other) return [];
+		return {
+			_id: chat._id,
+			name: other.name || "Unknown User",
+			avatar: other.avatar?.url ? [other.avatar.url] : [],
+			members: [other._id],
+		};
+	});
 
-		if (!chat) {
-			return next(new ErrorHandler(404, "Chat does not exists"));
-		}
+	return res.status(200).json({ success: true, chats, page, hasMore });
+});
 
-		const otherMembers = chat.members.filter(
-			(member: {
-				_id: string;
-				name: string;
-				avatar: { _id: string; url: string };
-			}) => member._id.toString() !== req.user!.toString()
-		);
+export const getChatDetails = TryCatch(async (req, res, next) => {
+	const chat: any = await Chat.findOne({
+		_id: req.params.id,
+		members: req.user,
+	})
+		.populate("members", "name avatar")
+		.lean();
 
-		res.status(200).json({
-			success: true,
-			chat: {
-				_id: chat._id,
-				name: otherMembers[0].name,
-				avatar: [otherMembers[0].avatar.url],
-				members: [chat.members[0]._id, chat.members[1]._id],
-			},
-		});
+	const other = chat && otherMember(chat.members, req.user!);
+
+	if (!other) {
+		return next(new ErrorHandler(404, "Chat does not exists"));
 	}
-);
+
+	res.status(200).json({
+		success: true,
+		chat: {
+			_id: chat._id,
+			name: other.name,
+			avatar: other.avatar?.url ? [other.avatar.url] : [],
+			members: chat.members.map((member: Member) => member._id),
+		},
+	});
+});
 
 export const deleteChat = TryCatch(async (req, res, next) => {
 	const chatId = req.params.id;
 
-	const chat = await Chat.findById(chatId);
+	const removed = await inTransaction(async (session) => {
+		const chat = await Chat.findOneAndDelete(
+			{ _id: chatId, members: req.user },
+			{ session }
+		).lean<{ members: unknown[] }>();
+		if (!chat) return null;
 
-	if (!chat) {
+		const messages = await Message.find(
+			{ chat: chatId, "attachments.0": { $exists: true } },
+			"attachments",
+			{ session }
+		).lean<{ attachments: { public_id: string; url: string }[] }[]>();
+
+		await Message.deleteMany({ chat: chatId }, { session });
+
+		return {
+			members: chat.members,
+			files: messages.flatMap(({ attachments }) =>
+				attachments.map(({ public_id, url }) => ({ public_id, url }))
+			),
+		};
+	});
+
+	if (!removed) {
 		return next(new ErrorHandler(404, "Chat does not exists"));
 	}
 
-	const members = chat.members;
-
-	const messagesWithAttachments = await Message.find({
-		chat: chatId,
-		attachments: { $exists: true, $ne: [] },
-	});
-
-	const public_ids = messagesWithAttachments.map(({ attachments }) =>
-		attachments.map(({ public_id }: { public_id: string }) => public_id)
-	);
-
-	await Promise.all([
-		deletePublicIdFromCloudinary(public_ids),
-		chat.deleteOne(),
-		Message.deleteMany({ chat: chatId }),
-	]);
-
-	emitEvent(req, REFETCH_CHATS, members);
+	await forgetContacts(removed.members);
+	await enqueueCleanup(removed.files);
+	emitEvent(req, REFETCH_CHATS, removed.members);
 
 	res.status(200).json({
 		success: true,

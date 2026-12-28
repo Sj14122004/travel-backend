@@ -1,191 +1,184 @@
-import { NextFunction, Request, Response } from "express";
+import type { QueryFilter } from "mongoose";
 import { REFETCH_CHATS } from "../constants/events.js";
-import { emitEvent } from "../lib/helper.js";
+import { emitEvent, forgetContacts, toPage } from "../lib/helper.js";
 import { TryCatch } from "../middlewares/error.js";
 import { Chat } from "../models/chatModel.js";
-import { Requests } from "../models/requestModel.js";
+import { Requests, type RequestModel } from "../models/requestModel.js";
 import { User } from "../models/userModel.js";
+import { inTransaction } from "../utils/connectDB.js";
 import ErrorHandler from "../utils/errorHandler.js";
 
-export const sendFriendRequest = TryCatch(
-	async (
-		req: Request<{}, {}, { receiver: string }>,
-		res: Response,
-		next: NextFunction
-	) => {
-		const { receiver } = req.body;
+const PAGE_SIZE = 20;
 
-		const user = await User.findById(receiver);
+export const sendFriendRequest = TryCatch(async (req, res, next) => {
+	const { receiver } = req.body;
 
-		if (!user) {
-			return next(new ErrorHandler(400, "User not found"));
-		}
+	if (receiver === req.user) {
+		return next(
+			new ErrorHandler(400, "You cannot send a friend request to yourself")
+		);
+	}
 
-		const request = await Requests.findOne({
+	const [user, request, chat] = await Promise.all([
+		User.exists({ _id: receiver, isVerified: true }),
+		Requests.exists({
+			requestType: "friend",
 			$or: [
-				{ requestType: "friend", sender: req.user, receiver },
-				{ requestType: "friend", sender: receiver, receiver: req.user },
+				{ sender: req.user, receiver },
+				{ sender: receiver, receiver: req.user },
 			],
-		});
+		}),
+		Chat.exists({ members: { $all: [req.user, receiver] } }),
+	]);
 
-		if (request) {
-			return next(new ErrorHandler(400, "Request already sent"));
-		}
+	if (!user) return next(new ErrorHandler(400, "User not found"));
+	if (request) return next(new ErrorHandler(400, "Request already sent"));
+	if (chat) return next(new ErrorHandler(400, "You are already friends"));
 
-		const chat = await Chat.findOne({
-			members: { $all: [req.user, receiver] },
-		});
-
-		if (chat) {
-			return next(new ErrorHandler(400, "You are already friends"));
-		}
-
+	try {
 		await Requests.create({
 			requestType: "friend",
 			sender: req.user,
 			receiver,
 		});
-
-		return res.status(201).json({
-			success: true,
-			message: "Request sent successfully",
-		});
+	} catch (error) {
+		if ((error as { code?: number }).code === 11000) {
+			return next(new ErrorHandler(400, "Request already sent"));
+		}
+		throw error;
 	}
-);
 
-export const acceptFriendRequest = TryCatch(
-	async (
-		req: Request<{}, {}, { requestId: string; accept: boolean }>,
-		res: Response,
-		next: NextFunction
-	) => {
-		const { requestId, accept } = req.body;
+	return res.status(201).json({
+		success: true,
+		message: "Request sent successfully",
+	});
+});
 
-		const request = await Requests.findById(requestId);
+export const acceptFriendRequest = TryCatch(async (req, res, next) => {
+	const { requestId, accept } = req.body;
 
-		if (!request) {
-			return next(new ErrorHandler(400, "Request not found"));
-		}
+	// Taking the request, creating the chat and telling the sender happen
+	// together. Deleting it first means a double click finds nothing to accept.
+	const members = await inTransaction(async (session) => {
+		const request = await Requests.findOneAndDelete(
+			{ _id: requestId, receiver: req.user, requestType: "friend" },
+			{ session }
+		).lean();
+		if (!request) return null;
 
-		if (request.receiver.toString() !== req.user!.toString()) {
-			return next(new ErrorHandler(400, "You are not authorized to do this"));
-		}
-
-		const members = [request.sender.toString(), request.receiver.toString()];
+		const pair = [String(request.sender), String(request.receiver)];
 
 		if (accept) {
-			await Chat.create({
-				members,
-			});
+			const existing = await Chat.exists({ members: { $all: pair } }).session(
+				session
+			);
+			if (!existing) await Chat.create([{ members: pair }], { session });
 		}
 
-		await request.deleteOne();
-
-		await Requests.create({
-			requestType: accept ? "accept" : "reject",
-			sender: request.receiver,
-			receiver: request.sender,
-		});
-
-		emitEvent(req, REFETCH_CHATS, members);
-
-		return res.status(200).json({
-			success: true,
-			message: `Request ${accept ? "accepted" : "rejected"} successfully`,
-		});
-	}
-);
-
-export const deleteNotification = TryCatch(
-	async (req: Request, res: Response, next: NextFunction) => {
-		const { id } = req.params;
-
-		const request = await Requests.findById(id);
-
-		if (!request) {
-			return next(new ErrorHandler(400, "Request not found"));
-		}
-
-		if (request.receiver.toString() !== req.user!.toString()) {
-			return next(new ErrorHandler(400, "You are not authorized to do this"));
-		}
-
-		await request.deleteOne();
-
-		return res.status(200).json({
-			success: true,
-			message: "Notification deleted successfully",
-		});
-	}
-);
-
-export const getAllNotifications = TryCatch(
-	async (req: Request, res: Response, next: NextFunction) => {
-		const requests = await Requests.find({ receiver: req.user })
-			.populate("sender", "name avatar")
-			.sort({ createdAt: -1 });
-
-		return res.status(200).json({
-			success: true,
-			requests,
-		});
-	}
-);
-
-export const markAllAsRead = TryCatch(
-	async (req: Request, res: Response, next: NextFunction) => {
-		await Requests.updateMany(
-			{ receiver: req.user, read: false },
-			{ read: true }
+		await Requests.create(
+			[
+				{
+					requestType: accept ? "accept" : "reject",
+					sender: request.receiver,
+					receiver: request.sender,
+				},
+			],
+			{ session }
 		);
+		return pair;
+	});
 
-		return res.status(200).json({
-			success: true,
-			message: "All notifications marked as read",
+	if (!members) return next(new ErrorHandler(400, "Request not found"));
+
+	await forgetContacts(members);
+	emitEvent(req, REFETCH_CHATS, members);
+
+	return res.status(200).json({
+		success: true,
+		message: `Request ${accept ? "accepted" : "rejected"} successfully`,
+	});
+});
+
+export const deleteNotification = TryCatch(async (req, res, next) => {
+	const { deletedCount } = await Requests.deleteOne({
+		_id: req.params.id,
+		receiver: req.user,
+	});
+
+	if (!deletedCount) return next(new ErrorHandler(400, "Request not found"));
+
+	return res.status(200).json({
+		success: true,
+		message: "Notification deleted successfully",
+	});
+});
+
+const listRequests = (
+	filter: QueryFilter<RequestModel>,
+	page: number,
+	person: "sender" | "receiver",
+	fields: string,
+	limit = PAGE_SIZE
+) =>
+	Requests.find(filter)
+		.sort({ createdAt: -1, _id: -1 })
+		.skip((page - 1) * limit)
+		.limit(limit + 1)
+		.populate(person, fields)
+		.lean()
+		.then((rows) => {
+			const { items, hasMore } = toPage(rows, limit);
+			// The other person may have deleted their account.
+			return { requests: items.filter((row) => row[person]), hasMore };
 		});
-	}
-);
 
-export const getUnreadNotifications = TryCatch(
-	async (req: Request, res: Response, next: NextFunction) => {
-		const unreadNotifications = await Requests.countDocuments({
-			receiver: req.user,
-			read: false,
-		});
+export const getAllNotifications = TryCatch(async (req, res) => {
+	const { page } = req.query;
+	const result = await listRequests(
+		{ receiver: req.user } as QueryFilter<RequestModel>,
+		page,
+		"sender",
+		"name avatar"
+	);
+	return res.status(200).json({ success: true, page, ...result });
+});
 
-		return res.status(200).json({
-			success: true,
-			unreadNotifications,
-		});
-	}
-);
+export const getFriendRequests = TryCatch(async (req, res) => {
+	const { page } = req.query;
+	const result = await listRequests(
+		{ receiver: req.user, requestType: "friend" } as QueryFilter<RequestModel>,
+		page,
+		"sender",
+		"name avatar dob"
+	);
+	return res.status(200).json({ success: true, page, ...result });
+});
 
-export const getFriendRequests = TryCatch(
-	async (req: Request, res: Response, next: NextFunction) => {
-		const requests = await Requests.find({
-			receiver: req.user,
-			requestType: "friend",
-		}).populate("sender", "name avatar dob");
+export const getRecentActivity = TryCatch(async (req, res) => {
+	const { requests } = await listRequests(
+		{ sender: req.user } as QueryFilter<RequestModel>,
+		1,
+		"receiver",
+		"name avatar dob",
+		4
+	);
+	return res.status(200).json({ success: true, requests });
+});
 
-		return res.status(200).json({
-			success: true,
-			requests,
-		});
-	}
-);
+export const markAllAsRead = TryCatch(async (req, res) => {
+	await Requests.updateMany({ receiver: req.user, read: false }, { read: true });
 
-export const getRecentActivity = TryCatch(
-	async (req: Request, res: Response, next: NextFunction) => {
-		const requests = await Requests.find({
-			sender: req.user,
-		})
-			.populate("receiver", "name avatar dob")
-			.sort({ createdAt: -1 })
-			.limit(4);
+	return res.status(200).json({
+		success: true,
+		message: "All notifications marked as read",
+	});
+});
 
-		return res.status(200).json({
-			success: true,
-			requests,
-		});
-	}
-);
+export const getUnreadNotifications = TryCatch(async (req, res) => {
+	const unreadNotifications = await Requests.countDocuments({
+		receiver: req.user,
+		read: false,
+	});
+
+	return res.status(200).json({ success: true, unreadNotifications });
+});

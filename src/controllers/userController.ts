@@ -1,498 +1,243 @@
-import { compare, hash } from "bcrypt";
-import cloudinary from "cloudinary";
-import { NextFunction, Request, Response } from "express";
-import jwt from "jsonwebtoken";
+import type { QueryFilter } from "mongoose";
+import { env } from "../config/env.js";
+import { enqueueCleanup } from "../jobs/queue.js";
+import {
+	cached,
+	invalidate,
+	invalidateList,
+	listVersion,
+} from "../lib/cache.js";
+import { uploadAvatar } from "../lib/cloudinary.js";
+import { toPage } from "../lib/helper.js";
 import { TryCatch } from "../middlewares/error.js";
 import { Requests } from "../models/requestModel.js";
-import { User } from "../models/userModel.js";
 import {
-	LoginUser,
-	RegisterUser,
-	SearchTravellers,
-	TravellerStatus,
-	UpdateRating,
-	UpdateUser,
-	VerifyUser,
-} from "../types/apiTypes.js";
-import { BaseQuery } from "../types/types.js";
+	CARD_FIELDS,
+	OWN_FIELDS,
+	PUBLIC_FIELDS,
+	User,
+	type UserModel,
+} from "../models/userModel.js";
 import ErrorHandler from "../utils/errorHandler.js";
-import { getBase64 } from "../utils/getBase64.js";
-import { sendVerificationEMail } from "../utils/sendEmail.js";
 
-export const registerUser = TryCatch(
-	async (
-		req: Request<{}, {}, RegisterUser>,
-		res: Response,
-		next: NextFunction
-	) => {
-		const { name, email, password, dob, sex, city, smoking, alcohol, bio } =
-			req.body;
+const PAGE_SIZE = 20;
 
-		const photo = req.file;
+/** Call after anything that changes what other people see of a user. */
+const refreshPublicData = (userId: string) =>
+	Promise.all([invalidate("profile", userId), invalidateList("popular")]);
 
-		if (
-			!name ||
-			!email ||
-			!password ||
-			!dob ||
-			!sex ||
-			!city ||
-			!smoking ||
-			!alcohol ||
-			!bio
-		) {
-			return next(new ErrorHandler(400, "Please enter all fields"));
-		}
+const escapeRegex = (value: string) =>
+	value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-		const birthDate = new Date(dob);
-		let age = new Date().getFullYear() - birthDate.getFullYear();
-		const monthDifference = new Date().getMonth() - birthDate.getMonth();
-		if (
-			monthDifference < 0 ||
-			(monthDifference === 0 && new Date().getDate() < birthDate.getDate())
-		) {
-			age--;
-		}
+export const getProfile = TryCatch(async (req, res, next) => {
+	const { id } = req.params;
 
-		if (age < 10) {
-			return next(new ErrorHandler(400, "User must be at least 10 years old"));
-		}
+	const user = await cached("profile", id, 300, () =>
+		User.findOne({ _id: id, isVerified: true }, PUBLIC_FIELDS).lean()
+	);
 
-		if (!photo) {
-			return next(new ErrorHandler(400, "Please upload a photo"));
-		}
+	if (!user) return next(new ErrorHandler(404, "User not found"));
 
-		let user = await User.findOne({ email, isVerified: true });
+	return res.status(200).json({ success: true, user });
+});
 
-		if (user) {
-			return next(new ErrorHandler(400, "Email already exists"));
-		}
+export const getMyProfile = TryCatch(async (req, res, next) => {
+	const user = await User.findById(req.user, OWN_FIELDS).lean();
 
-		user = await User.findOne({ email, isVerified: false });
-		if (user) {
-			await cloudinary.v2.uploader.destroy(user.avatar._id);
-			await user.deleteOne();
-		}
+	if (!user) return next(new ErrorHandler(404, "User not found"));
 
-		const verifyToken = Math.floor(Math.random() * 100000)
-			.toString()
-			.padStart(5, "0");
-		const verifyTokenExpiry = new Date(Date.now() + 5 * 60 * 1000);
+	return res.status(200).json({ success: true, user });
+});
 
-		const hashedPasssword = await hash(password, 10);
+export const getPopularUsers = TryCatch(async (req, res) => {
+	const { page } = req.query;
+	const version = await listVersion("popular");
 
-		const result = await cloudinary.v2.uploader.upload(getBase64(photo), {
-			folder: "avatar",
-		});
+	const { items, hasMore } = await cached(
+		"popular",
+		`${version}:${page}`,
+		60,
+		async () =>
+			toPage(
+				await User.find(
+					{
+						isVerified: true,
+						isLookingForTraveller: true,
+						rating: { $gte: 10 },
+					},
+					CARD_FIELDS
+				)
+					.sort({ _id: 1 })
+					.skip((page - 1) * PAGE_SIZE)
+					.limit(PAGE_SIZE + 1)
+					.lean(),
+				PAGE_SIZE
+			)
+	);
 
-		user = await User.create({
-			name,
-			email,
-			bio,
-			password: hashedPasssword,
-			dob,
-			sex,
-			city,
-			smoking,
-			alcohol,
-			verifyToken,
-			verifyTokenExpiry,
-			avatar: {
-				_id: result.public_id,
-				url: result.secure_url,
-			},
-		});
+	res.status(200).json({ success: true, users: items, page, hasMore });
+});
 
-		const emailResponse = await sendVerificationEMail(email, verifyToken);
+export const updateProfile = TryCatch(async (req, res, next) => {
+	const photo = req.file;
+	const avatar = photo && (await uploadAvatar(photo));
 
-		if (!emailResponse.success) {
-			return next(new ErrorHandler(500, "Error sending verification email"));
-		}
+	const before = await User.findByIdAndUpdate(
+		req.user,
+		{
+			...req.body,
+			...(avatar && { avatar: { _id: avatar.public_id, url: avatar.url } }),
+		},
+		{ projection: "avatar", runValidators: true }
+	).lean();
 
-		return res.status(201).json({
-			success: true,
-			message: "User registered successfully. Verification email sent.",
-			user,
-		});
+	if (!before) return next(new ErrorHandler(404, "User not found"));
+
+	if (avatar) {
+		// Only after the new photo is saved, so a failure never leaves no photo.
+		await enqueueCleanup([
+			{ public_id: before.avatar._id, url: before.avatar.url },
+		]);
 	}
-);
+	await refreshPublicData(req.user!);
 
-export const loginUser = TryCatch(
-	async (
-		req: Request<{}, {}, LoginUser>,
-		res: Response,
-		next: NextFunction
-	) => {
-		const { email, password, cloudflareToken } = req.body;
+	res
+		.status(200)
+		.json({ success: true, message: "Profile updated successfully" });
+});
 
-		if (!email || !password) {
-			return next(new ErrorHandler(400, "Please enter all fields"));
-		}
+export const updateTravellerStatus = TryCatch(async (req, res, next) => {
+	const { destination, date, explore } = req.body;
 
-		let formData = new FormData();
-		formData.append("secret", process.env.SECRET_KEY as string);
-		formData.append("response", cloudflareToken);
+	const user = await User.findById(req.user, "isLookingForTraveller").lean();
 
-		const url = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
-		const result = await fetch(url, {
-			body: formData,
-			method: "POST",
-		});
-		const challengeSucceeded = (await result.json()).success;
+	if (!user) return next(new ErrorHandler(404, "User not found"));
 
-		if (!challengeSucceeded) {
-			return next(new ErrorHandler(403, "Invalid reCAPTCHA token"));
-		}
-
-		const user = await User.findOne({ email, isVerified: true }).select(
-			"+password"
-		);
-
-		if (!user) {
-			return next(new ErrorHandler(400, "User not found or not verified"));
-		}
-
-		const isMatch = await compare(password, user.password);
-
-		if (!isMatch) {
-			return next(new ErrorHandler(400, "Invalid email or password"));
-		}
-
-		const token = jwt.sign(
-			{ _id: user._id },
-			process.env.JWT_SECRET as string,
+	if (!explore && user.isLookingForTraveller) {
+		await User.updateOne(
+			{ _id: req.user },
 			{
-				expiresIn: "7d",
+				$set: { isLookingForTraveller: false },
+				$unset: { destination: 1, date: 1 },
 			}
 		);
-
-		res
-			.status(200)
-			.cookie("tripunitetoken", token, {
-				maxAge: 7 * 24 * 60 * 60 * 1000,
-				httpOnly: true,
-				secure: true,
-				sameSite: "none",
-			})
-			.json({
-				success: true,
-				message: `Welcome back ${user.name}`,
-				user: {
-					_id: user._id,
-					name: user.name,
-					email: user.email,
-					dob: user.dob,
-					sex: user.sex,
-					city: user.city,
-					smoking: user.smoking,
-					alcohol: user.alcohol,
-					avatar: user.avatar,
-					bio: user.bio,
-					isLookingForTraveller: user.isLookingForTraveller,
-					rating: user.rating,
-				},
-			});
-	}
-);
-
-export const logoutUser = TryCatch(
-	async (req: Request, res: Response, next: NextFunction) => {
-		res
-			.status(200)
-			.cookie("tripunitetoken", null, {
-				maxAge: 0,
-				httpOnly: true,
-				secure: true,
-				sameSite: "none",
-			})
-			.json({ success: true, message: "User logged out successfully" });
-	}
-);
-
-export const verifyUser = TryCatch(
-	async (
-		req: Request<{}, {}, VerifyUser>,
-		res: Response,
-		next: NextFunction
-	) => {
-		const { id, token } = req.body;
-
-		const user = await User.findById(id);
-
-		if (!user) {
-			return next(new ErrorHandler(404, "User not found"));
-		}
-
-		const isValid =
-			user.verifyToken === token &&
-			new Date(user.verifyTokenExpiry!) > new Date();
-
-		if (!isValid) {
-			return next(new ErrorHandler(401, "Invalid token or token expired"));
-		}
-
-		user.isVerified = true;
-		user.verifyToken = undefined;
-		user.verifyTokenExpiry = undefined;
-
-		await user.save();
-		res.status(200).json({
-			success: true,
-			message: "User verified successfully. Login to continue",
-		});
-	}
-);
-
-export const getProfile = TryCatch(
-	async (req: Request, res: Response, next: NextFunction) => {
-		const id = req.params.id;
-
-		const user = await User.findById(id);
-
-		if (!user) {
-			return next(new ErrorHandler(404, "User not found"));
-		}
-
-		return res.status(200).json({ success: true, user });
-	}
-);
-
-export const getMyProfile = TryCatch(
-	async (req: Request, res: Response, next: NextFunction) => {
-		const user = await User.findById(req.user);
-
-		if (!user) {
-			return next(new ErrorHandler(404, "User not found"));
-		}
-
-		return res.status(200).json({ success: true, user });
-	}
-);
-
-export const getPopularUsers = TryCatch(
-	async (req: Request, res: Response, next: NextFunction) => {
-		const users = await User.find({
-			isVerified: true,
-			isLookingForTraveller: true,
-			rating: { $gte: 10 },
-		});
-
-		res.status(200).json({ success: true, users });
-	}
-);
-
-export const updateProfile = TryCatch(
-	async (
-		req: Request<{}, {}, UpdateUser>,
-		res: Response,
-		next: NextFunction
-	) => {
-		const { name, dob, sex, city, smoking, alcohol } = req.body;
-		const photo = req.file;
-
-		const user = await User.findById(req.user);
-
-		if (!user) {
-			return next(new ErrorHandler(404, "User not found"));
-		}
-
-		cloudinary.v2.uploader.destroy(user.avatar._id);
-
-		const result = await cloudinary.v2.uploader.upload(getBase64(photo!), {
-			folder: "avatar",
-		});
-
-		user.name = name;
-		user.dob = dob;
-		user.sex = sex;
-		user.city = city;
-		user.smoking = smoking;
-		user.alcohol = alcohol;
-		user.avatar = {
-			_id: result.public_id,
-			url: result.secure_url,
-		};
-
-		await user.save();
-
-		res
-			.status(200)
-			.json({ success: true, message: "Profile updated successfully" });
-	}
-);
-
-export const updateTravellerStatus = TryCatch(
-	async (
-		req: Request<{}, {}, TravellerStatus>,
-		res: Response,
-		next: NextFunction
-	) => {
-		const { destination, date, explore = false } = req.body;
-
-		const user = await User.findById(req.user);
-
-		if (!user) {
-			return next(new ErrorHandler(404, "User not found"));
-		}
-
-		if (!explore && user.isLookingForTraveller === true) {
-			user.isLookingForTraveller = false;
-			user.destination = undefined;
-			user.date = undefined;
-			await user.save();
-		} else {
-			if (!destination || !date) {
-				return next(
-					new ErrorHandler(
-						400,
-						"Please enter destination place and date of visit"
-					)
-				);
-			}
-
-			const inputDate = new Date(date);
-
-			if (inputDate < new Date())
-				return next(
-					new ErrorHandler(400, "Date of visit should be in the future")
-				);
-
-			user.isLookingForTraveller = true;
-			user.destination = destination.toLowerCase();
-			user.date = new Date(date);
-
-			await user.save();
-		}
-
-		res.status(200).json({
-			success: true,
-			message: "Traveller status updated successfully",
-		});
-	}
-);
-
-export const updateRating = TryCatch(
-	async (
-		req: Request<{}, {}, UpdateRating>,
-		res: Response,
-		next: NextFunction
-	) => {
-		const { id } = req.body;
-
-		if (!id) {
-			return next(new ErrorHandler(404, "Please enter all fields"));
-		}
-
-		const existingUser = await User.findById(id);
-
-		if (!existingUser) {
-			return next(new ErrorHandler(404, "User not found"));
-		}
-
-		let isPresent = false;
-
-		existingUser.reviews &&
-			existingUser.reviews.forEach((user) => {
-				if (user.toString() === req.user?.toString()) {
-					isPresent = true;
-				}
-			});
-
-		if (!isPresent) {
-			if (!existingUser.reviews) {
-				existingUser.reviews = [req.user as string];
-			} else {
-				existingUser.reviews.push(req.user as string);
-			}
-			existingUser.rating += 1;
-
-			const me = await User.findById(req.user);
-
-			const request = await Requests.findOne({
-				requestType: "upvote",
-				sender: req.user,
-				receiver: existingUser._id,
-			});
-
-			if (!request)
-				await Requests.create({
-					requestType: "upvote",
-					sender: req.user,
-					receiver: existingUser._id,
-				});
-		} else {
-			existingUser.reviews = existingUser.reviews!.filter(
-				(user) => user.toString() !== req.user?.toString()
+	} else {
+		if (!destination || !date) {
+			return next(
+				new ErrorHandler(
+					400,
+					"Please enter destination place and date of visit"
+				)
 			);
-			existingUser.rating! -= 1;
 		}
 
-		await existingUser.save();
+		if (new Date(date) < new Date()) {
+			return next(
+				new ErrorHandler(400, "Date of visit should be in the future")
+			);
+		}
 
-		res
-			.status(200)
-			.json({ success: true, message: "Rating updated successfully" });
+		await User.updateOne(
+			{ _id: req.user },
+			{
+				isLookingForTraveller: true,
+				destination: destination.toLowerCase(),
+				date: new Date(date),
+			}
+		);
 	}
-);
 
-export const hasUpvotedProfile = TryCatch(
-	async (req: Request, res: Response, next: NextFunction) => {
-		const id = req.params.id;
+	await refreshPublicData(req.user!);
 
-		if (!id) {
-			return next(new ErrorHandler(404, "Please enter all fields"));
+	res.status(200).json({
+		success: true,
+		message: "Traveller status updated successfully",
+	});
+});
+
+export const updateRating = TryCatch(async (req, res, next) => {
+	const { id } = req.body;
+	const me = req.user!;
+
+	// The condition and the change are one step, so two quick clicks can never
+	// count the same person twice.
+	const added = await User.updateOne(
+		{ _id: id, isVerified: true, reviews: { $ne: me } },
+		{ $addToSet: { reviews: me }, $inc: { rating: 1 } }
+	);
+
+	if (added.modifiedCount) {
+		const notification = { requestType: "upvote", sender: me, receiver: id };
+		if (!(await Requests.exists(notification))) {
+			await Requests.create(notification);
 		}
-
-		const existingUser = await User.findById(id);
-
-		if (!existingUser) {
+	} else {
+		const removed = await User.updateOne(
+			{ _id: id, reviews: me },
+			{ $pull: { reviews: me }, $inc: { rating: -1 } }
+		);
+		if (!removed.matchedCount) {
 			return next(new ErrorHandler(404, "User not found"));
 		}
-
-		let isPresent = false;
-
-		existingUser.reviews &&
-			existingUser.reviews.forEach((user) => {
-				if (user.toString() === req.user?.toString()) {
-					isPresent = true;
-				}
-			});
-
-		res.status(200).json({ success: true, isPresent });
 	}
-);
 
-export const searchTravellers = TryCatch(
-	async (
-		req: Request<{}, {}, {}, SearchTravellers>,
-		res: Response,
-		next: NextFunction
-	) => {
-		const { destination, age, sex } = req.query;
+	await refreshPublicData(id);
 
-		const baseQuery: BaseQuery = {};
+	res
+		.status(200)
+		.json({ success: true, message: "Rating updated successfully" });
+});
 
-		if (destination) {
-			baseQuery.destination = { $regex: destination, $options: "i" };
-		}
+export const hasUpvotedProfile = TryCatch(async (req, res, next) => {
+	const user = await User.findById(req.params.id, {
+		reviews: { $elemMatch: { $eq: req.user } },
+	}).lean();
 
-		if (age) {
-			baseQuery.dob = {
-				$gte: new Date(Date.now() - age * 365 * 24 * 60 * 60 * 1000),
-			};
-		}
+	if (!user) return next(new ErrorHandler(404, "User not found"));
 
-		if (sex) {
-			baseQuery.sex = sex;
-		}
+	res
+		.status(200)
+		.json({ success: true, isPresent: Boolean(user.reviews?.length) });
+});
 
-		const users = await User.find({
-			_id: { $ne: req.user },
-			isVerified: true,
-			isLookingForTraveller: true,
-			...baseQuery,
-		});
+export const searchTravellers = TryCatch(async (req, res) => {
+	const { destination, age, sex, page } = req.query;
 
-		return res.status(200).json({ success: true, users });
+	const filter: QueryFilter<UserModel> = {
+		_id: { $ne: req.user },
+		isVerified: true,
+		isLookingForTraveller: true,
+	};
+
+	// Destinations are stored in lower case.
+	if (destination) {
+		filter.destination = { $regex: escapeRegex(destination.toLowerCase()) };
 	}
-);
+	if (age) {
+		filter.dob = {
+			$gte: new Date(Date.now() - age * 365 * 24 * 60 * 60 * 1000),
+		};
+	}
+	if (sex) filter.sex = sex;
+
+	const rows = await User.find(filter, CARD_FIELDS)
+		.sort({ _id: 1 })
+		.skip((page - 1) * PAGE_SIZE)
+		.limit(PAGE_SIZE + 1)
+		.maxTimeMS(5000)
+		.lean();
+
+	const { items, hasMore } = toPage(rows, PAGE_SIZE);
+
+	return res.status(200).json({ success: true, users: items, page, hasMore });
+});
+
+/** Relay servers for video calls. Sent only to logged in users, never built into the site. */
+export const getIceServers = TryCatch(async (_req, res) => {
+	const { urls, username, credential } = env.turn;
+	const iceServers: object[] = [{ urls: "stun:stun.relay.metered.ca:80" }];
+	if (urls.length && username && credential) {
+		iceServers.push({ urls, username, credential });
+	}
+	res.status(200).json({ success: true, iceServers });
+});

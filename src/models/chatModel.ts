@@ -1,4 +1,4 @@
-import mongoose, { Document, Schema } from "mongoose";
+import mongoose, { Schema } from "mongoose";
 
 const schema = new Schema(
 	{
@@ -10,7 +10,9 @@ const schema = new Schema(
 			},
 		],
 	},
-	{ timestamps: true }
+	{ timestamps: true, autoIndex: false }
 );
+
+schema.index({ members: 1 });
 
 export const Chat = mongoose.models?.Chat || mongoose.model("Chat", schema);

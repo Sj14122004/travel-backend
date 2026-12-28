@@ -1,0 +1,659 @@
+openapi: 3.1.0
+info:
+  title: Travel Link API
+  version: 1.0.0
+  description: |
+    Every reply has `success`. Failed replies also have `message`, and `requestId` to find the request in the logs.
+
+    Logging in sets a secure, httpOnly cookie that the browser sends with each request.
+    Requests that change something are refused unless their `Origin` is a website listed in `CLIENT_SERVER`.
+    Any route can answer 429 when it is called too often.
+servers:
+  - url: http://localhost:3000
+security:
+  - session: []
+tags:
+  - { name: Account }
+  - { name: Travellers }
+  - { name: Requests, description: Friend requests, upvotes and notifications }
+  - { name: Chat }
+  - { name: Admin, description: Needs the admin role }
+  - { name: Operations }
+paths:
+  /api/v1/user/register:
+    post:
+      tags: [Account]
+      summary: Sign up and get a code by email
+      security: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema: { $ref: '#/components/schemas/Register' }
+      responses:
+        '201':
+          description: Done
+          content:
+            application/json:
+              schema:
+                { type: object, properties: { success: { type: boolean }, message: { type: string }, user: { type: object, properties: { _id: { type: string }, name: { type: string } } } } }
+        '400': { $ref: '#/components/responses/Invalid' }
+  /api/v1/user/verify:
+    put:
+      tags: [Account]
+      summary: Confirm the email address with the 5-digit code
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Verify' }
+      responses:
+        '200': { $ref: '#/components/responses/Done' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/NotLoggedIn' }
+  /api/v1/user/login:
+    post:
+      tags: [Account]
+      summary: Log in and set the session cookie
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Login' }
+      responses:
+        '200':
+          description: Done
+          content:
+            application/json:
+              schema:
+                { type: object, properties: { success: { type: boolean }, message: { type: string }, user: { $ref: '#/components/schemas/Me' } } }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooMany' }
+  /api/v1/user/logout:
+    post:
+      tags: [Account]
+      summary: Clear the session cookie
+      security: []
+      responses:
+        '200': { $ref: '#/components/responses/Done' }
+  /api/v1/user/password/forgot:
+    post:
+      tags: [Account]
+      summary: Email a password reset link. The reply is the same whether or not the account exists
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ForgotPassword' }
+      responses:
+        '200': { $ref: '#/components/responses/Done' }
+        '400': { $ref: '#/components/responses/Invalid' }
+  /api/v1/user/password/reset:
+    put:
+      tags: [Account]
+      summary: Set a new password with the emailed link. The link works once, for 30 minutes
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ResetPassword' }
+      responses:
+        '200': { $ref: '#/components/responses/Done' }
+        '400': { $ref: '#/components/responses/Invalid' }
+  /api/v1/user/my:
+    get:
+      tags: [Account]
+      summary: Your own profile
+      responses:
+        '200':
+          description: Done
+          content:
+            application/json:
+              schema:
+                { type: object, properties: { success: { type: boolean }, user: { $ref: '#/components/schemas/Me' } } }
+        '401': { $ref: '#/components/responses/NotLoggedIn' }
+  /api/v1/user/update:
+    put:
+      tags: [Account]
+      summary: Change your profile
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema: { $ref: '#/components/schemas/Details' }
+      responses:
+        '200': { $ref: '#/components/responses/Done' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/NotLoggedIn' }
+  /api/v1/user/travel:
+    put:
+      tags: [Account]
+      summary: Set where and when you travel
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Travel' }
+      responses:
+        '200': { $ref: '#/components/responses/Done' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/NotLoggedIn' }
+  /api/v1/user/popular:
+    get:
+      tags: [Travellers]
+      summary: Travellers with the highest rating
+      parameters:
+        - $ref: '#/components/parameters/page'
+      responses:
+        '200':
+          description: Done
+          content:
+            application/json:
+              schema:
+                { type: object, properties: { success: { type: boolean }, users: { type: array, items: { $ref: '#/components/schemas/Traveller' } }, page: { type: integer }, hasMore: { type: boolean } } }
+        '401': { $ref: '#/components/responses/NotLoggedIn' }
+  /api/v1/user/search:
+    get:
+      tags: [Travellers]
+      summary: Search travellers
+      parameters:
+        - $ref: '#/components/parameters/destination'
+        - $ref: '#/components/parameters/age'
+        - $ref: '#/components/parameters/sex'
+        - $ref: '#/components/parameters/page'
+      responses:
+        '200':
+          description: Done
+          content:
+            application/json:
+              schema:
+                { type: object, properties: { success: { type: boolean }, users: { type: array, items: { $ref: '#/components/schemas/Traveller' } }, page: { type: integer }, hasMore: { type: boolean } } }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/NotLoggedIn' }
+  /api/v1/user/profile/{id}:
+    get:
+      tags: [Travellers]
+      summary: Public profile
+      parameters:
+        - $ref: '#/components/parameters/id'
+      responses:
+        '200':
+          description: Done
+          content:
+            application/json:
+              schema:
+                { type: object, properties: { success: { type: boolean }, user: { $ref: '#/components/schemas/Traveller' } } }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/NotLoggedIn' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/user/rating:
+    put:
+      tags: [Travellers]
+      summary: Add or remove your upvote
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UserId' }
+      responses:
+        '200': { $ref: '#/components/responses/Done' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/NotLoggedIn' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/user/upvoted/{id}:
+    get:
+      tags: [Travellers]
+      summary: Have you upvoted this traveller?
+      parameters:
+        - $ref: '#/components/parameters/id'
+      responses:
+        '200':
+          description: Done
+          content:
+            application/json:
+              schema:
+                { type: object, properties: { success: { type: boolean }, isPresent: { type: boolean } } }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/NotLoggedIn' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/user/ice-servers:
+    get:
+      tags: [Chat]
+      summary: Servers a video call connects through
+      responses:
+        '200':
+          description: Done
+          content:
+            application/json:
+              schema:
+                { type: object, properties: { success: { type: boolean }, iceServers: { type: array, items: { type: object } } } }
+        '401': { $ref: '#/components/responses/NotLoggedIn' }
+  /api/v1/request/new:
+    post:
+      tags: [Requests]
+      summary: Send a friend request
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FriendRequest' }
+      responses:
+        '201': { $ref: '#/components/responses/Done' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/NotLoggedIn' }
+  /api/v1/request/accept:
+    put:
+      tags: [Requests]
+      summary: Accept or reject a friend request. Accepting opens a chat
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AcceptRequest' }
+      responses:
+        '200': { $ref: '#/components/responses/Done' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/NotLoggedIn' }
+  /api/v1/request/notifications:
+    get:
+      tags: [Requests]
+      summary: Your notifications
+      parameters:
+        - $ref: '#/components/parameters/page'
+      responses:
+        '200':
+          description: Done
+          content:
+            application/json:
+              schema:
+                { type: object, properties: { success: { type: boolean }, requests: { type: array, items: { $ref: '#/components/schemas/Notice' } }, page: { type: integer }, hasMore: { type: boolean } } }
+        '401': { $ref: '#/components/responses/NotLoggedIn' }
+  /api/v1/request/friends:
+    get:
+      tags: [Requests]
+      summary: Friend requests waiting for your answer
+      parameters:
+        - $ref: '#/components/parameters/page'
+      responses:
+        '200':
+          description: Done
+          content:
+            application/json:
+              schema:
+                { type: object, properties: { success: { type: boolean }, requests: { type: array, items: { $ref: '#/components/schemas/Notice' } }, page: { type: integer }, hasMore: { type: boolean } } }
+        '401': { $ref: '#/components/responses/NotLoggedIn' }
+  /api/v1/request/recent:
+    get:
+      tags: [Requests]
+      summary: Your recent activity
+      responses:
+        '200':
+          description: Done
+          content:
+            application/json:
+              schema:
+                { type: object, properties: { success: { type: boolean }, requests: { type: array, items: { $ref: '#/components/schemas/Notice' } } } }
+        '401': { $ref: '#/components/responses/NotLoggedIn' }
+  /api/v1/request/unread:
+    get:
+      tags: [Requests]
+      summary: Number of unread notifications
+      responses:
+        '200':
+          description: Done
+          content:
+            application/json:
+              schema:
+                { type: object, properties: { success: { type: boolean }, unreadNotifications: { type: integer } } }
+        '401': { $ref: '#/components/responses/NotLoggedIn' }
+  /api/v1/request/read:
+    put:
+      tags: [Requests]
+      summary: Mark all notifications as read
+      responses:
+        '200': { $ref: '#/components/responses/Done' }
+        '401': { $ref: '#/components/responses/NotLoggedIn' }
+  /api/v1/request/{id}:
+    delete:
+      tags: [Requests]
+      summary: Delete a notification
+      parameters:
+        - $ref: '#/components/parameters/id'
+      responses:
+        '200': { $ref: '#/components/responses/Done' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/NotLoggedIn' }
+  /api/v1/chat/my:
+    get:
+      tags: [Chat]
+      summary: Your chats
+      parameters:
+        - $ref: '#/components/parameters/page'
+      responses:
+        '200':
+          description: Done
+          content:
+            application/json:
+              schema:
+                { type: object, properties: { success: { type: boolean }, chats: { type: array, items: { $ref: '#/components/schemas/Chat' } }, page: { type: integer }, hasMore: { type: boolean } } }
+        '401': { $ref: '#/components/responses/NotLoggedIn' }
+  /api/v1/chat/{id}:
+    get:
+      tags: [Chat]
+      summary: One chat
+      parameters:
+        - $ref: '#/components/parameters/id'
+      responses:
+        '200':
+          description: Done
+          content:
+            application/json:
+              schema:
+                { type: object, properties: { success: { type: boolean }, chat: { $ref: '#/components/schemas/Chat' } } }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/NotLoggedIn' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Chat]
+      summary: Delete a chat with its messages and files. Members only
+      parameters:
+        - $ref: '#/components/parameters/id'
+      responses:
+        '200': { $ref: '#/components/responses/Done' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/NotLoggedIn' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/message/attachments:
+    post:
+      tags: [Chat]
+      summary: Send up to 5 files of 5 MB each
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema: { $ref: '#/components/schemas/Attachments' }
+      responses:
+        '201':
+          description: Done
+          content:
+            application/json:
+              schema:
+                { type: object, properties: { success: { type: boolean }, message: { $ref: '#/components/schemas/Message' } } }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/NotLoggedIn' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/message/{id}:
+    get:
+      tags: [Chat]
+      summary: Messages of a chat. Page 1 has the newest
+      parameters:
+        - $ref: '#/components/parameters/id'
+        - $ref: '#/components/parameters/page'
+      responses:
+        '200':
+          description: Done
+          content:
+            application/json:
+              schema:
+                { type: object, properties: { success: { type: boolean }, messages: { type: array, items: { $ref: '#/components/schemas/Message' } }, totalPages: { type: integer } } }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/NotLoggedIn' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/admin/users/{id}/role:
+    put:
+      tags: [Admin]
+      summary: Change a role. Recorded in the audit log
+      parameters:
+        - $ref: '#/components/parameters/id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Role' }
+      responses:
+        '200': { $ref: '#/components/responses/Done' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/NotLoggedIn' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/admin/audit:
+    get:
+      tags: [Admin]
+      summary: Who changed what, newest first
+      parameters:
+        - $ref: '#/components/parameters/page'
+      responses:
+        '200':
+          description: Done
+          content:
+            application/json:
+              schema:
+                { type: object, properties: { success: { type: boolean }, entries: { type: array, items: { $ref: '#/components/schemas/AuditEntry' } }, page: { type: integer }, hasMore: { type: boolean } } }
+        '401': { $ref: '#/components/responses/NotLoggedIn' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/admin/latency:
+    get:
+      tags: [Admin]
+      summary: P50, P95 and P99 of each route over 10 minutes, for the server that answers
+      responses:
+        '200':
+          description: Done
+          content:
+            application/json:
+              schema:
+                { type: object, properties: { success: { type: boolean }, routes: { type: array, items: { $ref: '#/components/schemas/Latency' } } } }
+        '401': { $ref: '#/components/responses/NotLoggedIn' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /health/live:
+    get:
+      tags: [Operations]
+      summary: Is the process running?
+      security: []
+      responses:
+        '200':
+          description: Done
+          content:
+            application/json:
+              schema:
+                { type: object, properties: { success: { type: boolean }, status: { type: string }, version: { type: string } } }
+  /health/ready:
+    get:
+      tags: [Operations]
+      summary: Can it serve users? Answers 503 when the database is unreachable or the server is stopping
+      security: []
+      responses:
+        '200':
+          description: Done
+          content:
+            application/json:
+              schema:
+                { type: object, properties: { success: { type: boolean }, status: { type: string }, checks: { type: object }, version: { type: string } } }
+  /metrics:
+    get:
+      tags: [Operations]
+      summary: Prometheus metrics. Send METRICS_TOKEN as a bearer token
+      security: []
+      responses:
+        '200':
+          description: Metrics
+          content: { text/plain: { schema: { type: string } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+components:
+  securitySchemes:
+    session: { type: apiKey, in: cookie, name: tripunitetoken }
+  parameters:
+    id: { name: id, in: path, required: true, schema: { $ref: '#/components/schemas/Id' } }
+    page: { name: page, in: query, schema: { type: integer, minimum: 1, default: 1 } }
+    destination: { name: destination, in: query, schema: { type: string, maxLength: 100 } }
+    age: { name: age, in: query, schema: { type: integer, minimum: 1, maximum: 150 } }
+    sex: { name: sex, in: query, schema: { $ref: '#/components/schemas/Sex' } }
+  responses:
+    Done:
+      description: Done
+      content: { application/json: { schema: { $ref: '#/components/schemas/Reply' } } }
+    Invalid:
+      description: Something in the request is not valid
+      content: { application/json: { schema: { $ref: '#/components/schemas/Reply' } } }
+    NotLoggedIn:
+      description: Not logged in, or the code is wrong or expired
+      content: { application/json: { schema: { $ref: '#/components/schemas/Reply' } } }
+    Forbidden:
+      description: Not allowed
+      content: { application/json: { schema: { $ref: '#/components/schemas/Reply' } } }
+    NotFound:
+      description: Not found
+      content: { application/json: { schema: { $ref: '#/components/schemas/Reply' } } }
+    TooMany:
+      description: Too many attempts. Try again later
+      content: { application/json: { schema: { $ref: '#/components/schemas/Reply' } } }
+  schemas:
+    Reply:
+      type: object
+      required: [success]
+      properties:
+        success: { type: boolean }
+        message: { type: string }
+        requestId: { type: string }
+    Id: { type: string, pattern: '^[a-fA-F0-9]{24}$' }
+    Sex: { type: string, enum: [male, female] }
+    Details:
+      type: object
+      required: [name, dob, sex, city, smoking, alcohol]
+      properties:
+        name: { type: string, minLength: 2, maxLength: 50 }
+        dob: { type: string, format: date }
+        sex: { $ref: '#/components/schemas/Sex' }
+        city: { type: string, maxLength: 100 }
+        smoking: { type: boolean }
+        alcohol: { type: boolean }
+        photo: { type: string, format: binary, description: 'JPEG, PNG, GIF, WebP or AVIF, up to 5 MB' }
+    Register:
+      allOf:
+        - $ref: '#/components/schemas/Details'
+        - type: object
+          required: [email, password, bio, photo]
+          properties:
+            email: { type: string, format: email }
+            password: { type: string, minLength: 8, maxLength: 128 }
+            bio: { type: string, maxLength: 500 }
+    Login:
+      type: object
+      required: [email, password, cloudflareToken]
+      properties:
+        email: { type: string }
+        password: { type: string }
+        cloudflareToken: { type: string, description: Cloudflare Turnstile token }
+    Verify:
+      type: object
+      required: [id, token]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        token: { type: string }
+    ForgotPassword:
+      type: object
+      required: [email]
+      properties: { email: { type: string, format: email } }
+    ResetPassword:
+      type: object
+      required: [token, password]
+      properties:
+        token: { type: string }
+        password: { type: string, minLength: 8, maxLength: 128 }
+    Travel:
+      type: object
+      properties:
+        destination: { type: string, maxLength: 100 }
+        date: { type: string, format: date-time, description: Must be in the future }
+        explore: { type: boolean, default: false }
+    UserId:
+      type: object
+      required: [id]
+      properties: { id: { $ref: '#/components/schemas/Id' } }
+    FriendRequest:
+      type: object
+      required: [receiver]
+      properties: { receiver: { $ref: '#/components/schemas/Id' } }
+    AcceptRequest:
+      type: object
+      required: [requestId, accept]
+      properties:
+        requestId: { $ref: '#/components/schemas/Id' }
+        accept: { type: boolean }
+    Attachments:
+      type: object
+      required: [chatId, files]
+      properties:
+        chatId: { $ref: '#/components/schemas/Id' }
+        files: { type: array, maxItems: 5, items: { type: string, format: binary } }
+    Role:
+      type: object
+      required: [role]
+      properties: { role: { type: string, enum: [user, admin] } }
+    File:
+      type: object
+      properties: { public_id: { type: string }, url: { type: string } }
+    Traveller:
+      type: object
+      properties:
+        _id: { $ref: '#/components/schemas/Id' }
+        name: { type: string }
+        avatar: { $ref: '#/components/schemas/File' }
+        dob: { type: string }
+        sex: { $ref: '#/components/schemas/Sex' }
+        city: { type: string }
+        bio: { type: string }
+        smoking: { type: boolean }
+        alcohol: { type: boolean }
+        destination: { type: string }
+        date: { type: string }
+        rating: { type: integer }
+    Me:
+      allOf:
+        - $ref: '#/components/schemas/Traveller'
+        - type: object
+          properties: { email: { type: string } }
+    Notice:
+      type: object
+      properties:
+        _id: { $ref: '#/components/schemas/Id' }
+        requestType: { type: string, enum: [friend, upvote] }
+        sender: { type: object }
+        receiver: { type: [object, string] }
+        createdAt: { type: string }
+    Chat:
+      type: object
+      properties:
+        _id: { $ref: '#/components/schemas/Id' }
+        name: { type: string }
+        avatar: { type: array, items: { type: string } }
+        members: { type: array, items: { $ref: '#/components/schemas/Id' } }
+    Message:
+      type: object
+      properties:
+        _id: { $ref: '#/components/schemas/Id' }
+        chat: { $ref: '#/components/schemas/Id' }
+        content: { type: string }
+        attachments: { type: array, items: { $ref: '#/components/schemas/File' } }
+        sender: { type: [object, string] }
+        createdAt: { type: string }
+    AuditEntry:
+      type: object
+      properties:
+        actor: { type: object }
+        action: { type: string }
+        target: { type: object }
+        details: { type: object }
+        requestId: { type: string }
+        createdAt: { type: string }
+    Latency:
+      type: object
+      properties:
+        route: { type: string }
+        p50Ms: { type: integer }
+        p95Ms: { type: integer }
+        p99Ms: { type: integer }

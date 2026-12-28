@@ -1,6 +1,8 @@
 import mongoose, { Document, Schema } from "mongoose";
 
-export interface UserModel extends Document {
+export type Role = "user" | "admin";
+
+export interface UserModel extends Document<string> {
 	name: string;
 	password: string;
 	email: string;
@@ -19,6 +21,11 @@ export interface UserModel extends Document {
 	rating: number;
 	verifyToken?: string;
 	verifyTokenExpiry?: Date;
+	verifyAttempts?: number;
+	resetTokenHash?: string;
+	resetTokenExpiry?: Date;
+	tokenVersion?: number;
+	role?: Role;
 	isVerified: boolean;
 	isLookingForTraveller: boolean;
 	reviews: string[];
@@ -89,8 +96,18 @@ const schema: Schema<UserModel> = new Schema(
 			type: Number,
 			default: 0,
 		},
-		verifyToken: String,
-		verifyTokenExpiry: Date,
+		// Both codes are stored hashed and never leave the server.
+		verifyToken: { type: String, select: false },
+		verifyTokenExpiry: { type: Date, select: false },
+		verifyAttempts: { type: Number, select: false },
+		resetTokenHash: { type: String, select: false },
+		resetTokenExpiry: { type: Date, select: false },
+		tokenVersion: { type: Number, default: 0, select: false },
+		role: {
+			type: String,
+			enum: ["user", "admin"],
+			default: "user",
+		},
 		isVerified: {
 			type: Boolean,
 			default: false,
@@ -101,8 +118,20 @@ const schema: Schema<UserModel> = new Schema(
 		},
 		reviews: [String],
 	},
-	{ timestamps: true }
+	// Indexes are built by `npm run db:indexes`, never as a side effect of starting.
+	{ timestamps: true, autoIndex: false }
 );
+
+schema.index({ isLookingForTraveller: 1, isVerified: 1, _id: 1 });
+schema.index({ isLookingForTraveller: 1, isVerified: 1, destination: 1 });
+schema.index({ isLookingForTraveller: 1, isVerified: 1, rating: 1 });
+schema.index({ resetTokenHash: 1 }, { sparse: true });
+
+/** What other travellers may see. Everything else stays private. */
+export const PUBLIC_FIELDS =
+	"name avatar bio dob sex city smoking alcohol destination date rating isLookingForTraveller";
+export const CARD_FIELDS = "name avatar dob destination";
+export const OWN_FIELDS = `${PUBLIC_FIELDS} email isVerified role createdAt updatedAt`;
 
 export const User =
 	(mongoose.models?.User as mongoose.Model<UserModel>) ||

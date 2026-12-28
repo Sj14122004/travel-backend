@@ -28,7 +28,9 @@ const schema = new Schema(
 			},
 		],
 	},
-	{ timestamps: true }
+	{ timestamps: true, autoIndex: false }
 );
+
+schema.index({ chat: 1, createdAt: -1 });
 
 export const Message = mongoose.models.Message || model("Message", schema);

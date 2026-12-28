@@ -1,0 +1,54 @@
+name: CI
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "0 5 * * 1" # New vulnerabilities appear without any change here
+permissions: { contents: read }
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm test
+      - run: npm run audit:prod
+
+  # Two servers behind the load balancer, then a backup and a restore
+  stack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose up --build --detach
+      - name: Wait until it can serve users
+        run: timeout 120 sh -c 'until curl -fsS localhost:3000/health/ready; do sleep 2; done'
+      - name: Back up and restore
+        run: |
+          docker compose cp scripts mongo:/scripts
+          docker compose exec -T mongo sh -c 'command -v openssl || (apt-get update -qq && apt-get install -yqq openssl)'
+          docker compose exec -T mongo mongosh --quiet tripunite --eval 'db.drill.insertMany([{ a: 1 }, { a: 2 }])'
+          docker run --detach --name restore --network travel-link_default mongo:7
+          timeout 60 sh -c 'until docker exec restore mongosh --quiet --eval 1; do sleep 1; done'
+          docker compose exec -T -e BACKUP_PASSPHRASE=drill -e BACKUP_DIR=/tmp/backups \
+            -e MONGO_URL='mongodb://localhost:27017/?replicaSet=rs0' \
+            -e RESTORE_MONGO_URL=mongodb://restore:27017 mongo \
+            bash -c 'bash /scripts/test-restore.sh "$(bash /scripts/backup.sh)"'
+      - if: failure()
+        run: docker compose logs --tail 100
+
+  # Off until the repository variable DEPLOY_ENABLED is "true"
+  deploy:
+    needs: [test, stack]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+    uses: ./.github/workflows/deploy.yml
+    secrets: inherit
