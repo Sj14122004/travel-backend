@@ -8,7 +8,7 @@ Built with Express, TypeScript, MongoDB, Socket.IO and Redis (optional).
 
 ## Installation
 
-You need Node.js 20.19 or newer, and a MongoDB replica set. MongoDB Atlas is one already.
+You need Node.js 22, and a MongoDB replica set. MongoDB Atlas is one already.
 
 ```bash
 npm install

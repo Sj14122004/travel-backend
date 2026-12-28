@@ -1,8 +1,8 @@
 import compression from "compression";
 import cookieParser from "cookie-parser";
 import cors from "cors";
-import express from "express";
-import helmet from "helmet";
+import express, { type RequestHandler } from "express";
+import helmetModule, { type HelmetOptions } from "helmet";
 import { createServer } from "http";
 import mongoose from "mongoose";
 import { assertEnv, env } from "./config/env.js";
@@ -31,6 +31,11 @@ if (env.clientOrigins.length === 0) {
 		"CLIENT_SERVER env var is not set - the deployed frontend's origin will be rejected by CORS."
 	);
 }
+
+// Vercel compiles with settings that misread the type of this import.
+const helmet = helmetModule as unknown as (
+	options?: HelmetOptions
+) => RequestHandler;
 
 const app = express();
 export const server = createServer(app);

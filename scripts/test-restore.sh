@@ -14,7 +14,7 @@ count() {
 }
 
 [ "$(count)" = "0" ] || { echo "Refusing: the target database is not empty" >&2; exit 1; }
-"$(dirname "$0")/restore.sh" "$file"
+bash "$(dirname "$0")/restore.sh" "$file"
 restored="$(count)"
 [ "$restored" -gt 0 ] || { echo "FAILED: the backup restored no documents" >&2; exit 1; }
 echo "OK: $restored documents restored"
